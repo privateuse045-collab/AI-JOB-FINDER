@@ -632,6 +632,14 @@ def get_progress():
         LIMIT 20
     """).fetchall()
 
+    topic_rows = connection.execute("""
+        SELECT
+            TRIM(topic) as topic_name,
+            score
+        FROM practice_results
+        ORDER BY id ASC
+    """).fetchall()
+
     connection.close()
 
     history = []
@@ -643,12 +651,47 @@ def get_progress():
             "score": result["score"]
         })
 
+    # Group by normalized topic (trimmed, case-insensitive)
+    topics_grouped = {}
+    for row in topic_rows:
+        raw_name = row["topic_name"] or ""
+        clean_name = raw_name.strip()
+        if not clean_name:
+            continue
+        key = clean_name.lower()
+        score = float(row["score"] or 0.0)
+
+        if key not in topics_grouped:
+            topics_grouped[key] = {
+                "display_name": clean_name,  # Deterministic: preserves earliest recorded casing
+                "scores": [],
+            }
+        topics_grouped[key]["scores"].append(score)
+
+    skills_summary = []
+    for key, data in topics_grouped.items():
+        scores = data["scores"]
+        attempts = len(scores)
+        avg_score = round(sum(scores) / attempts, 2) if attempts > 0 else 0.0
+        best_score = round(max(scores), 2) if attempts > 0 else 0.0
+
+        skills_summary.append({
+            "topic": data["display_name"],
+            "attempts": attempts,
+            "average_score": avg_score,
+            "best_score": best_score
+        })
+
+    # Sort skills by attempts descending, then average_score descending
+    skills_summary.sort(key=lambda s: (s["attempts"], s["average_score"]), reverse=True)
+
     return {
         "success": True,
         "total_attempts": summary[0],
         "average_score": round(summary[1], 2),
         "best_score": summary[2],
-        "history": history
+        "history": history,
+        "skills_summary": skills_summary
     }
 
 
@@ -1239,10 +1282,42 @@ Return exactly this structure:
                 flags=re.IGNORECASE
             ).strip()
 
-        if clean_response.endswith("```"):
-            clean_response = clean_response[:-3].strip()
+        # Robustly locate JSON object if response has conversational preamble or trailing text
+        json_match = re.search(r"\{[\s\S]*\}", clean_response)
+        if not json_match:
+            raise ValueError("AI response did not contain a valid JSON object.")
 
-        training = json.loads(clean_response)
+        training = json.loads(json_match.group(0))
+
+        # Validate structure and required fields
+        if not isinstance(training, dict):
+            raise ValueError("Training lesson data must be a JSON object.")
+
+        required_fields = [
+            "topic",
+            "what_you_will_learn",
+            "concept_explanation",
+            "why_important",
+            "practical_example",
+            "code_example",
+            "practice_task",
+            "interview_questions",
+            "next_step"
+        ]
+
+        missing_fields = [f for f in required_fields if f not in training]
+        if missing_fields:
+            raise ValueError(f"Training response missing required fields: {', '.join(missing_fields)}")
+
+        # Validate field types to ensure frontend compatibility
+        if not isinstance(training["what_you_will_learn"], list):
+            training["what_you_will_learn"] = [str(training["what_you_will_learn"])]
+        if not isinstance(training["interview_questions"], list):
+            training["interview_questions"] = [str(training["interview_questions"])]
+
+        for str_field in ["topic", "concept_explanation", "why_important", "practical_example", "code_example", "practice_task", "next_step"]:
+            if not isinstance(training[str_field], str):
+                training[str_field] = str(training[str_field] or "")
 
         return {
             "success": True,
@@ -1252,11 +1327,14 @@ Return exactly this structure:
         }
 
     except Exception as e:
+        # Avoid logging sensitive data while printing a clean server trace
+        print(f"Training generation error: {e.__class__.__name__}")
 
+        # Return user-friendly error without exposing API keys, internal network traces, or raw exception bodies
         return {
             "success": False,
             "skill": request.skill,
             "level": request.level,
             "message": "Unable to generate training lesson.",
-            "error": str(e)
+            "error": "The AI service is temporarily unavailable or returned an invalid lesson format. Please try again."
         }

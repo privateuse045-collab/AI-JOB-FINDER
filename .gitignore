@@ -8,6 +8,10 @@ backend/app/main_backup*.py
 backend/app/main_before_*.py
 backend/app/job_matcher_backup.py
 backend/app/job_matcher_backup_before_bms_fix.py
+backend/app/ai_provider_manager_backup*.py
+frontend/src/*_backup*.jsx
+frontend/src/*_backup*.css
+*.txtnotepad
 
 # Practice and test files
 backend/app/sqlalchemy_practice.py

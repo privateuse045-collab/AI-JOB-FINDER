@@ -85,9 +85,36 @@ def is_transient_error(exception: Exception) -> bool:
     return False
 
 
+GEMINI_MAX_RETRIES = 2  # Total attempts: 1 initial + 2 retries = 3 attempts
+GEMINI_RETRY_BASE_DELAY = 0.5  # Short backoff delay in seconds
+
+
+def _is_permanent_error(exception: Exception) -> bool:
+    """
+    Identify errors that are definitely permanent/unretryable (e.g. auth, bad models, invalid args).
+    """
+    if exception is None:
+        return False
+    if isinstance(exception, (ValueError, TypeError, KeyError)):
+        return True
+
+    status_code = getattr(exception, "status_code", None) or getattr(exception, "code", None)
+    if status_code and isinstance(status_code, int) and status_code in {400, 401, 403, 404}:
+        return True
+
+    error_str = str(exception).lower()
+    permanent_indicators = [
+        "api key not valid", "api_key_invalid", "unauthenticated",
+        "permission_denied", "invalid argument", "not found",
+        "invalid model", "unauthorized", "forbidden"
+    ]
+    return any(ind in error_str for ind in permanent_indicators)
+
+
 def _call_gemini(prompt: str) -> str:
     """
-    Invoke Gemini using the official google-genai Client.
+    Invoke Gemini using the official google-genai Client with bounded retry for transient errors.
+    Total attempts: up to 3 (initial attempt + 2 retries).
     """
     gemini_key = os.getenv("GEMINI_API_KEY")
     if not gemini_key:
@@ -95,17 +122,55 @@ def _call_gemini(prompt: str) -> str:
 
     # Local import ensures graceful loading
     from google import genai
+    import time
 
     client = genai.Client(api_key=gemini_key)
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt
-    )
+    last_exception: Optional[Exception] = None
 
-    if not response or not hasattr(response, "text"):
-        raise ValueError("Gemini returned an empty or invalid response object.")
+    for attempt in range(GEMINI_MAX_RETRIES + 1):
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt
+            )
 
-    return response.text
+            if not response or not hasattr(response, "text"):
+                raise ValueError("Gemini returned an empty or invalid response object.")
+
+            return response.text
+
+        except Exception as e:
+            last_exception = e
+
+            # If permanent error or not transient, do not retry
+            if _is_permanent_error(e) or not is_transient_error(e):
+                logger.warning(
+                    "Permanent or non-transient error in Gemini call (%s). Aborting retries.",
+                    e.__class__.__name__
+                )
+                raise e
+
+            # If retries remaining, wait with short backoff
+            if attempt < GEMINI_MAX_RETRIES:
+                delay = GEMINI_RETRY_BASE_DELAY * (2 ** attempt)
+                logger.warning(
+                    "Transient error in Gemini call (%s). Retrying attempt %d/%d in %.1fs...",
+                    e.__class__.__name__,
+                    attempt + 1,
+                    GEMINI_MAX_RETRIES,
+                    delay
+                )
+                time.sleep(delay)
+            else:
+                logger.error(
+                    "Gemini transient retries exhausted after %d total attempts (%s).",
+                    GEMINI_MAX_RETRIES + 1,
+                    e.__class__.__name__
+                )
+
+    if last_exception is not None:
+        raise last_exception
+    raise RuntimeError("Gemini call failed without returning a response.")
 
 
 def _call_openai(prompt: str) -> str:

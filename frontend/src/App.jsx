@@ -571,6 +571,49 @@ function normalizeSkillForDisplay(skill) {
   };
 
   // ============================================================
+  // PROGRESS TRACKING
+  // ============================================================
+
+  const [progressData, setProgressData] = useState(null);
+  const [progressLoading, setProgressLoading] = useState(false);
+  const [progressError, setProgressError] = useState("");
+  const [showProgressSection, setShowProgressSection] = useState(false);
+
+  const fetchProgress = async () => {
+    setProgressLoading(true);
+    setProgressError("");
+
+    try {
+      const response = await fetch("http://127.0.0.1:8000/api/progress");
+      if (!response.ok) {
+        throw new Error("Progress API request failed");
+      }
+      const data = await response.json();
+      if (data.success) {
+        setProgressData(data);
+      } else {
+        setProgressError(data.message || "Failed to load progress data.");
+      }
+    } catch (err) {
+      console.error(err);
+      setProgressError("Unable to connect to progress service. Please check FastAPI server.");
+    } finally {
+      setProgressLoading(false);
+    }
+  };
+
+  const handleViewProgressClick = () => {
+    setShowProgressSection(true);
+    fetchProgress();
+    setTimeout(() => {
+      const el = document.getElementById("progress-section");
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth" });
+      }
+    }, 100);
+  };
+
+  // ============================================================
   // PRACTICE
   // ============================================================
 
@@ -748,6 +791,10 @@ function normalizeSkillForDisplay(skill) {
           score: data.score,
           rawText: data.evaluation,
         });
+        // Keep progress dashboard synchronized if it was viewed or loaded
+        if (progressData !== null || showProgressSection) {
+          fetchProgress();
+        }
       } else {
         setPracticeError(data.message || "Failed to evaluate answer.");
       }
@@ -1737,6 +1784,185 @@ function normalizeSkillForDisplay(skill) {
 
 
         {/* ====================================================
+            PROGRESS DASHBOARD
+        ==================================================== */}
+
+        {showProgressSection && (
+          <section className="progress-section" id="progress-section">
+            <div className="progress-section-header">
+              <div>
+                <h2>📊 Learning & Practice Progress</h2>
+                <p>Track your real practice performance, scores, and latest question history.</p>
+              </div>
+              <div className="progress-header-actions">
+                <button
+                  className="progress-refresh-btn"
+                  onClick={fetchProgress}
+                  disabled={progressLoading}
+                  title="Refresh progress data"
+                >
+                  {progressLoading ? "⏳ Updating..." : "🔄 Refresh"}
+                </button>
+                <button
+                  className="progress-close-btn"
+                  onClick={() => setShowProgressSection(false)}
+                  title="Close Progress Dashboard"
+                >
+                  ✕ Close
+                </button>
+              </div>
+            </div>
+
+            {/* ERROR BANNER */}
+            {progressError && (
+              <div className="practice-error-banner">
+                <span>⚠️ {progressError}</span>
+                <button className="progress-retry-btn" onClick={fetchProgress}>Try Again</button>
+              </div>
+            )}
+
+            {/* LOADING STATE */}
+            {progressLoading && !progressData && (
+              <div className="progress-loading-card">
+                <div className="spinner"></div>
+                <p>Loading your practice records...</p>
+              </div>
+            )}
+
+            {/* PROGRESS CONTENT */}
+            {progressData && (
+              <div className="progress-content-wrapper">
+                {/* 3 STAT CARDS */}
+                <div className="progress-stats-grid">
+                  <div className="progress-stat-card">
+                    <span className="stat-icon">📝</span>
+                    <div className="stat-details">
+                      <span className="stat-label">Total Attempts</span>
+                      <strong className="stat-number">{progressData.total_attempts}</strong>
+                    </div>
+                  </div>
+
+                  <div className="progress-stat-card">
+                    <span className="stat-icon">📈</span>
+                    <div className="stat-details">
+                      <span className="stat-label">Average Score</span>
+                      <strong className="stat-number">
+                        {progressData.total_attempts > 0 ? `${progressData.average_score} / 10` : "0.0 / 10"}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="progress-stat-card">
+                    <span className="stat-icon">🏆</span>
+                    <div className="stat-details">
+                      <span className="stat-label">Best Score</span>
+                      <strong className="stat-number">
+                        {progressData.total_attempts > 0 ? `${progressData.best_score} / 10` : "0 / 10"}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                {/* EMPTY STATE */}
+                {progressData.total_attempts === 0 ? (
+                  <div className="progress-empty-card">
+                    <span className="empty-icon">🎯</span>
+                    <h3>No Practice Attempts Yet</h3>
+                    <p>
+                      You haven't evaluated any practice questions yet. Start a session to track your scores and build job readiness!
+                    </p>
+                    <button
+                      className="primary-button"
+                      onClick={() => {
+                        setShowProgressSection(false);
+                        handleStartPracticeClick();
+                      }}
+                    >
+                      🚀 Start Your First Practice
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {/* SKILL-WISE PRACTICE SUMMARY */}
+                    {progressData.skills_summary && progressData.skills_summary.length > 0 && (
+                      <div className="progress-skills-wrapper">
+                        <h3>Skill-wise Practice Summary</h3>
+                        <div className="skills-summary-grid">
+                          {progressData.skills_summary.map((skill, idx) => {
+                            const avg = Number(skill.average_score);
+                            const best = Number(skill.best_score);
+                            const percent = Math.min(Math.max((avg / 10) * 100, 0), 100);
+                            const scoreClass = avg >= 7 ? "score-high" : avg >= 5 ? "score-mid" : "score-low";
+
+                            return (
+                              <div key={idx} className="skill-progress-card">
+                                <div className="skill-card-top">
+                                  <h4 className="skill-name">{skill.topic}</h4>
+                                  <span className="skill-attempts-badge">
+                                    {skill.attempts} {skill.attempts === 1 ? "attempt" : "attempts"}
+                                  </span>
+                                </div>
+
+                                <div className="skill-bar-container">
+                                  <div className="skill-bar-track">
+                                    <div
+                                      className={`skill-bar-fill ${scoreClass}`}
+                                      style={{ width: `${percent}%` }}
+                                    ></div>
+                                  </div>
+                                </div>
+
+                                <div className="skill-card-stats">
+                                  <span>
+                                    Average: <strong className={`skill-stat-text ${scoreClass}`}>{avg} / 10</strong>
+                                  </span>
+                                  <span>
+                                    Best: <strong>{best} / 10</strong>
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* RECENT ACTIVITY LIST */}
+                    <div className="progress-history-wrapper">
+                    <h3>Recent Practice History</h3>
+                    <div className="progress-history-list">
+                      {progressData.history && progressData.history.length > 0 ? (
+                        progressData.history.map((item, idx) => {
+                          const scoreNum = Number(item.score);
+                          const scoreClass = scoreNum >= 7 ? "score-high" : scoreNum >= 5 ? "score-mid" : "score-low";
+                          return (
+                            <div key={idx} className="progress-history-item">
+                              <div className="history-item-left">
+                                <span className="history-index">#{idx + 1}</span>
+                                <div>
+                                  <h4 className="history-topic">{item.topic}</h4>
+                                  <span className="difficulty-badge">{item.difficulty}</span>
+                                </div>
+                              </div>
+                              <div className={`history-score-badge ${scoreClass}`}>
+                                <span>Score: <strong>{item.score} / 10</strong></span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <p className="no-history-subtext">No recent entries found.</p>
+                      )}
+                    </div>
+                  </div>
+                </>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* ====================================================
             FEATURES
         ==================================================== */}
 
@@ -1865,7 +2091,7 @@ function normalizeSkillForDisplay(skill) {
               Track your learning and interview preparation.
             </p>
 
-            <button>
+            <button onClick={handleViewProgressClick}>
               View Progress
             </button>
 
