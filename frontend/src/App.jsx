@@ -1,12 +1,640 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { BrowserRouter, Routes, Route, useNavigate } from "react-router-dom";
+import { apiFetch } from "./api";
+import { AuthProvider, LoginPage, ProtectedRoute, RegisterPage, useAuth } from "./AuthContext";
 import "./App.css";
+
+// ============================================================
+// GUIDED ONBOARDING STEPS & VOICE ASSISTANT MODAL
+// ============================================================
+
+const ONBOARDING_STORAGE_KEY = "ai_job_finder_onboarding_completed";
+const ONBOARDING_STEP_KEY = "ai_job_finder_onboarding_step";
+
+const ONBOARDING_STEPS = [
+  {
+    id: 1,
+    title: "Profile Setup",
+    route: "/profile",
+    instruction:
+      "Go to the Profile page (/profile) and fill in your Name, Skills, Experience, Location, Preferred Role, and Expected Salary. Click Save Profile to save your details.",
+    actionHint: "Save your profile on /profile, then navigate to the Dashboard (/).",
+    detectKey: "profileSaved",
+  },
+  {
+    id: 2,
+    title: "Dashboard Overview",
+    route: "/",
+    instruction:
+      "Welcome to the main Dashboard (/). Here you can search for matching jobs, view your Skill Gap Overview, use AI Training, attempt Practice questions, and check your Progress Dashboard.",
+    actionHint: "Review the Dashboard sections and click Next when ready.",
+    detectKey: null,
+  },
+  {
+    id: 3,
+    title: "Find My Best Jobs",
+    route: "/",
+    instruction:
+      "Click the '🔎 Find My Best Jobs' button on the Dashboard to match jobs against your saved profile.",
+    actionHint: "Run a job search using '🔎 Find My Best Jobs'.",
+    detectKey: "hasSearched",
+  },
+  {
+    id: 4,
+    title: "Skill Gap Overview",
+    route: "/",
+    instruction:
+      "Scroll to the '📚 Skill Gap Overview' section to see any missing skills identified from your matched jobs (or confirm if you have no missing skills).",
+    actionHint: "View the Skill Gap Overview section, then click Next.",
+    detectKey: "hasSearched",
+  },
+  {
+    id: 5,
+    title: "AI Training",
+    route: "/",
+    instruction:
+      "Open the '🎓 AI Training' section, select a skill, and generate a structured learning lesson.",
+    actionHint: "Generate an AI Training lesson or click Next once reviewed.",
+    detectKey: null,
+  },
+  {
+    id: 6,
+    title: "Practice",
+    route: "/",
+    instruction:
+      "Go to the Practice section, generate practice questions for a skill, and submit your answer to get AI evaluation.",
+    actionHint: "Attempt a practice question or click Next once reviewed.",
+    detectKey: null,
+  },
+  {
+    id: 7,
+    title: "Practice History & Progress Dashboard",
+    route: "/",
+    instruction:
+      "Open the Progress Dashboard to review your 'Skill-wise Practice Summary' and 'Recent Practice History'.",
+    actionHint: "Check your Progress Dashboard, then click Next.",
+    detectKey: null,
+  },
+  {
+    id: 8,
+    title: "Onboarding Complete",
+    route: "/",
+    instruction:
+      "Congratulations! You are ready to use AI Job Finder independently. You can continue using Voice Chat anytime or restart this tour whenever you like.",
+    actionHint: "Click Finish Tour to complete onboarding.",
+    detectKey: null,
+  },
+];
+
+function VoiceAssistantModal({
+  isOpen,
+  onClose,
+  onboardingContext = {},
+  initialMode = "chat",
+  onOnboardingDone,
+}) {
+  const SpeechRecognitionAPI =
+    typeof window !== "undefined"
+      ? window.SpeechRecognition || window.webkitSpeechRecognition
+      : null;
+
+  const isSpeechSupported = Boolean(SpeechRecognitionAPI);
+  const isTtsSupported =
+    typeof window !== "undefined" && "speechSynthesis" in window;
+
+  const [language, setLanguage] = useState("en-IN");
+  const [mode, setMode] = useState(initialMode); // "tour" | "chat"
+  const [currentStepIndex, setCurrentStepIndex] = useState(() => {
+    const saved = Number(localStorage.getItem(ONBOARDING_STEP_KEY));
+    return Number.isInteger(saved) && saved >= 0 && saved < ONBOARDING_STEPS.length
+      ? saved
+      : 0;
+  });
+  const [textInput, setTextInput] = useState("");
+  const [status, setStatus] = useState(
+    isSpeechSupported ? "ready" : "unsupported"
+  );
+  const [transcript, setTranscript] = useState("");
+  const [aiResponse, setAiResponse] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
+
+  const recognitionRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const requestSubmittedRef = useRef(false);
+
+  const stopSpeaking = useCallback(() => {
+    if (isTtsSupported) {
+      window.speechSynthesis.cancel();
+    }
+    if (isMountedRef.current && status === "speaking") {
+      setStatus("ready");
+    }
+  }, [isTtsSupported, status]);
+
+  const stopListening = useCallback(() => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore stop errors if recognition already ended
+      }
+      recognitionRef.current = null;
+    }
+  }, []);
+
+  const cleanupAll = useCallback(() => {
+    stopListening();
+    if (isTtsSupported) {
+      window.speechSynthesis.cancel();
+    }
+  }, [stopListening, isTtsSupported]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      cleanupAll();
+    };
+  }, [cleanupAll]);
+
+  useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+    } else {
+      cleanupAll();
+      setStatus(isSpeechSupported ? "ready" : "unsupported");
+      setErrorMessage("");
+      requestSubmittedRef.current = false;
+    }
+  }, [isOpen, initialMode, cleanupAll, isSpeechSupported]);
+
+  useEffect(() => {
+    localStorage.setItem(ONBOARDING_STEP_KEY, String(currentStepIndex));
+  }, [currentStepIndex]);
+
+  const speakText = useCallback(
+    (text) => {
+      if (!isTtsSupported || !text) {
+        if (isMountedRef.current) setStatus("ready");
+        return;
+      }
+
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = language;
+
+      const voices = window.speechSynthesis.getVoices();
+      if (voices.length > 0) {
+        const exactMatch = voices.find(
+          (v) => v.lang.toLowerCase() === language.toLowerCase()
+        );
+        const langPrefix = language.split("-")[0].toLowerCase();
+        const prefixMatch = voices.find((v) =>
+          v.lang.toLowerCase().startsWith(langPrefix)
+        );
+        if (exactMatch) {
+          utterance.voice = exactMatch;
+        } else if (prefixMatch) {
+          utterance.voice = prefixMatch;
+        }
+      }
+
+      utterance.onstart = () => {
+        if (isMountedRef.current) setStatus("speaking");
+      };
+      utterance.onend = () => {
+        if (isMountedRef.current) setStatus("ready");
+      };
+      utterance.onerror = () => {
+        if (isMountedRef.current) setStatus("ready");
+      };
+
+      window.speechSynthesis.speak(utterance);
+    },
+    [isTtsSupported, language]
+  );
+
+  const currentStep = ONBOARDING_STEPS[currentStepIndex];
+  const isStepDetectedComplete = Boolean(
+    currentStep.detectKey && onboardingContext[currentStep.detectKey]
+  );
+
+  const completeOnboarding = () => {
+    localStorage.setItem(ONBOARDING_STORAGE_KEY, "true");
+    localStorage.setItem(ONBOARDING_STEP_KEY, "0");
+    if (onOnboardingDone) onOnboardingDone();
+    setMode("chat");
+  };
+
+  const skipOnboarding = () => {
+    localStorage.setItem(ONBOARDING_STORAGE_KEY, "true");
+    if (onOnboardingDone) onOnboardingDone();
+    handleClose();
+  };
+
+  const restartTour = () => {
+    localStorage.removeItem(ONBOARDING_STORAGE_KEY);
+    setCurrentStepIndex(0);
+    setMode("tour");
+    setAiResponse("");
+    setTranscript("");
+    setErrorMessage("");
+  };
+
+  const sendToAI = useCallback(
+    async (spokenText) => {
+      if (!spokenText.trim()) return;
+
+      setStatus("processing");
+      setErrorMessage("");
+      setAiResponse("");
+
+      const langLabel = language === "hi-IN" ? "Hindi" : "English";
+      const promptToSend =
+        mode === "tour"
+          ? `You are the AI Job Finder Guided Onboarding Assistant. Respond in ${langLabel}.
+Current Onboarding Step (${currentStep.id} of ${ONBOARDING_STEPS.length}): ${currentStep.title}
+Step Instruction: ${currentStep.instruction}
+Current Route: ${onboardingContext.currentRoute || "/"}
+User Question: ${spokenText}
+
+Answer the user's question accurately using only actual AI Job Finder features (/profile, Dashboard, Find My Best Jobs, Skill Gap Overview, AI Training, Practice, Progress Dashboard, Skill-wise Practice Summary, Recent Practice History), then briefly invite them to continue Step ${currentStep.id}.`
+          : spokenText;
+
+      try {
+        const res = await apiFetch("/api/ai/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: promptToSend }),
+        });
+
+        if (!res.ok) {
+          throw new Error(`Server returned status ${res.status}`);
+        }
+
+        const data = await res.json();
+        if (!isMountedRef.current) return;
+
+        if (data.success && data.response) {
+          setAiResponse(data.response);
+          speakText(data.response);
+        } else {
+          throw new Error(data.error || "AI did not return a valid response.");
+        }
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        setStatus("error");
+        setErrorMessage(
+          err.message || "Failed to get a response from AI. Please try again."
+        );
+      }
+    },
+    [speakText]
+  );
+
+  const startListening = () => {
+    if (!isSpeechSupported) {
+      setStatus("unsupported");
+      return;
+    }
+
+    cleanupAll();
+    requestSubmittedRef.current = false;
+    setErrorMessage("");
+    setTranscript("");
+    setAiResponse("");
+
+    const recognition = new SpeechRecognitionAPI();
+    recognition.lang = language;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    recognition.continuous = false;
+
+    recognition.onresult = (event) => {
+      if (!isMountedRef.current || requestSubmittedRef.current) return;
+      const resultText = event.results?.[0]?.[0]?.transcript || "";
+      if (resultText.trim()) {
+        requestSubmittedRef.current = true;
+        setTranscript(resultText);
+        stopListening();
+        sendToAI(resultText);
+      }
+    };
+
+    recognition.onerror = (event) => {
+      if (!isMountedRef.current) return;
+      stopListening();
+      setStatus("error");
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        setErrorMessage(
+          "Microphone permission was denied. Please allow microphone access and try again."
+        );
+      } else if (event.error === "no-speech") {
+        setErrorMessage("No speech was detected. Please speak clearly and try again.");
+      } else {
+        setErrorMessage(`Speech recognition error: ${event.error || "unknown"}`);
+      }
+    };
+
+    recognition.onend = () => {
+      if (!isMountedRef.current) return;
+      if (!requestSubmittedRef.current && status === "listening") {
+        setStatus("ready");
+      }
+    };
+
+    try {
+      recognitionRef.current = recognition;
+      setStatus("listening");
+      recognition.start();
+    } catch (err) {
+      stopListening();
+      setStatus("error");
+      setErrorMessage(err.message || "Unable to start microphone.");
+    }
+  };
+
+  const handleClose = () => {
+    cleanupAll();
+    onClose();
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="voice-modal-overlay" onClick={handleClose}>
+      <div
+        className="voice-modal"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="AI Voice Assistant"
+      >
+        <div className="voice-modal-header">
+          <h2>🎤 AI Voice &amp; Onboarding Assistant</h2>
+          <button
+            type="button"
+            className="voice-close-btn"
+            onClick={handleClose}
+            aria-label="Close Voice Assistant"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="voice-mode-tabs">
+          <button
+            type="button"
+            className={`voice-tab-btn ${mode === "tour" ? "active" : ""}`}
+            onClick={() => setMode("tour")}
+          >
+            🧭 Guided Tour
+          </button>
+          <button
+            type="button"
+            className={`voice-tab-btn ${mode === "chat" ? "active" : ""}`}
+            onClick={() => setMode("chat")}
+          >
+            💬 Voice Chat
+          </button>
+        </div>
+
+        {mode === "tour" && (
+          <div className="voice-tour-card">
+            <div className="voice-tour-top">
+              <span className="voice-step-indicator">
+                Step {currentStep.id} of {ONBOARDING_STEPS.length}
+              </span>
+              {isStepDetectedComplete ? (
+                <span className="voice-step-done">✓ Completed</span>
+              ) : (
+                <span className="voice-step-pending">Action / Review</span>
+              )}
+            </div>
+            <h3>{currentStep.title}</h3>
+            <p className="voice-tour-instruction">{currentStep.instruction}</p>
+            <p className="voice-tour-hint">
+              <strong>Next action:</strong> {currentStep.actionHint}
+            </p>
+            <div className="voice-tour-actions">
+              {isTtsSupported && (
+                <button
+                  type="button"
+                  className="voice-secondary-btn"
+                  onClick={() =>
+                    speakText(`${currentStep.title}. ${currentStep.instruction}`)
+                  }
+                >
+                  🔊 Read Step
+                </button>
+              )}
+              <button
+                type="button"
+                className="voice-secondary-btn"
+                disabled={currentStepIndex === 0}
+                onClick={() => setCurrentStepIndex((i) => Math.max(0, i - 1))}
+              >
+                ← Previous
+              </button>
+              {currentStepIndex < ONBOARDING_STEPS.length - 1 ? (
+                <>
+                  <button
+                    type="button"
+                    className="voice-primary-btn"
+                    onClick={() =>
+                      setCurrentStepIndex((i) =>
+                        Math.min(ONBOARDING_STEPS.length - 1, i + 1)
+                      )
+                    }
+                  >
+                    Next →
+                  </button>
+                  <button
+                    type="button"
+                    className="voice-secondary-btn"
+                    onClick={() =>
+                      setCurrentStepIndex((i) =>
+                        Math.min(ONBOARDING_STEPS.length - 1, i + 1)
+                      )
+                    }
+                  >
+                    Skip Step
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="voice-primary-btn"
+                  onClick={completeOnboarding}
+                >
+                  ✓ Finish Tour
+                </button>
+              )}
+              <button
+                type="button"
+                className="voice-secondary-btn"
+                onClick={restartTour}
+              >
+                ↺ Restart Tour
+              </button>
+              <button
+                type="button"
+                className="voice-secondary-btn"
+                onClick={skipOnboarding}
+              >
+                Exit Tour
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="voice-modal-controls">
+          <label htmlFor="voice-lang-select">Language:</label>
+          <select
+            id="voice-lang-select"
+            value={language}
+            onChange={(e) => setLanguage(e.target.value)}
+            disabled={status === "listening" || status === "processing"}
+          >
+            <option value="en-IN">English (en-IN)</option>
+            <option value="hi-IN">Hindi (hi-IN)</option>
+          </select>
+
+          <span className={`voice-status-badge status-${status}`}>
+            {status === "ready" && "Ready"}
+            {status === "listening" && "Listening..."}
+            {status === "processing" && "Processing..."}
+            {status === "speaking" && "Speaking..."}
+            {status === "error" && "Error"}
+            {status === "unsupported" && "Unsupported Browser"}
+          </span>
+        </div>
+
+        {status === "unsupported" ? (
+          <div className="voice-error-box">
+            Your browser does not support Web Speech API voice recognition.
+            Please use Google Chrome or Microsoft Edge.
+          </div>
+        ) : (
+          <>
+            <div className="voice-action-row">
+              {status !== "listening" ? (
+                <button
+                  type="button"
+                  className="voice-primary-btn"
+                  onClick={startListening}
+                  disabled={status === "processing"}
+                >
+                  🎙️ Start Listening
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="voice-stop-btn"
+                  onClick={() => {
+                    stopListening();
+                    setStatus("ready");
+                  }}
+                >
+                  ⏹ Stop Listening
+                </button>
+              )}
+
+              {status === "speaking" && (
+                <button
+                  type="button"
+                  className="voice-stop-btn"
+                  onClick={stopSpeaking}
+                >
+                  🔇 Stop Speaking
+                </button>
+              )}
+
+              {aiResponse && status !== "speaking" && status !== "processing" && isTtsSupported && (
+                <button
+                  type="button"
+                  className="voice-secondary-btn"
+                  onClick={() => speakText(aiResponse)}
+                >
+                  🔊 Replay
+                </button>
+              )}
+            </div>
+
+            {errorMessage && (
+              <div className="voice-error-box">
+                <p>{errorMessage}</p>
+                <button
+                  type="button"
+                  className="voice-secondary-btn"
+                  onClick={startListening}
+                >
+                  🔄 Try Again
+                </button>
+              </div>
+            )}
+
+            {transcript && (
+              <div className="voice-transcript-box">
+                <strong>You said:</strong>
+                <p>{transcript}</p>
+              </div>
+            )}
+
+            {aiResponse && (
+              <div className="voice-response-box">
+                <strong>AI Response:</strong>
+                <p>{aiResponse}</p>
+              </div>
+            )}
+
+            <form
+              className="voice-text-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!textInput.trim() || status === "processing") return;
+                const q = textInput.trim();
+                setTranscript(q);
+                setTextInput("");
+                sendToAI(q);
+              }}
+            >
+              <input
+                type="text"
+                className="voice-text-input"
+                placeholder={
+                  mode === "tour"
+                    ? "Ask a question about this step..."
+                    : "Or type your question here..."
+                }
+                value={textInput}
+                onChange={(e) => setTextInput(e.target.value)}
+                disabled={status === "processing"}
+              />
+              <button
+                type="submit"
+                className="voice-primary-btn"
+                disabled={!textInput.trim() || status === "processing"}
+              >
+                Send
+              </button>
+            </form>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
 // ============================================================
 // PROFILE PAGE
 // ============================================================
 
 function ProfilePage() {
+  const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [profile, setProfile] = useState({
     name: "",
@@ -21,13 +649,18 @@ function ProfilePage() {
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileMessage, setProfileMessage] = useState("");
   const [profileError, setProfileError] = useState("");
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceMode, setVoiceMode] = useState("chat");
+  const [showWelcome, setShowWelcome] = useState(
+    () => !localStorage.getItem(ONBOARDING_STORAGE_KEY)
+  );
 
   useEffect(() => {
     const fetchProfile = async () => {
       setFetchingProfile(true);
 
       try {
-        const response = await fetch("http://127.0.0.1:8000/api/profile");
+        const response = await apiFetch("/api/profile");
 
         if (response.ok) {
           const data = await response.json();
@@ -61,8 +694,8 @@ function ProfilePage() {
     setProfileError("");
 
     try {
-      const response = await fetch(
-        "http://127.0.0.1:8000/api/profile",
+      const response = await apiFetch(
+        "/api/profile",
         {
           method: "POST",
           headers: {
@@ -129,12 +762,73 @@ function ProfilePage() {
           </p>
         </div>
 
-        <button
-          className="voice-button">
-          🎤 Talk to AI
-        </button>
+        <div className="header-actions">
+          {user && <span className="user-email-badge">{user.email}</span>}
+          <button
+            type="button"
+            className="voice-button"
+            onClick={() => {
+              setVoiceMode("chat");
+              setVoiceOpen(true);
+            }}>
+            🎤 Talk to AI
+          </button>
+          {user && (
+            <button
+              type="button"
+              className="logout-button"
+              onClick={logout}>
+              Logout
+            </button>
+          )}
+        </div>
 
       </header>
+
+      {showWelcome && (
+        <div className="onboarding-welcome-banner">
+          <div>
+            <strong>👋 Welcome to AI Job Finder!</strong>
+            <p>
+              Our AI Guide can walk you through Profile Setup, Job Matching,
+              Skill Gap Overview, AI Training, Practice, and Progress Dashboard.
+            </p>
+          </div>
+          <div className="onboarding-welcome-actions">
+            <button
+              type="button"
+              className="voice-primary-btn"
+              onClick={() => {
+                setVoiceMode("tour");
+                setVoiceOpen(true);
+              }}
+            >
+              🧭 Start Guided Tour
+            </button>
+            <button
+              type="button"
+              className="voice-secondary-btn"
+              onClick={() => {
+                localStorage.setItem(ONBOARDING_STORAGE_KEY, "true");
+                setShowWelcome(false);
+              }}
+            >
+              Skip Tour
+            </button>
+          </div>
+        </div>
+      )}
+
+      <VoiceAssistantModal
+        isOpen={voiceOpen}
+        onClose={() => setVoiceOpen(false)}
+        initialMode={voiceMode}
+        onboardingContext={{
+          currentRoute: "/profile",
+          profileSaved: Boolean(profile.name && profile.skills),
+        }}
+        onOnboardingDone={() => setShowWelcome(false)}
+      />
 
 
       {/* ======================================================
@@ -421,6 +1115,7 @@ function normalizeSkillForDisplay(skill) {
 // ============================================================
 
   function App() {
+  const { user, logout } = useAuth();
 // ============================================================
 // JOB MATCHING
 // ============================================================
@@ -437,12 +1132,17 @@ function normalizeSkillForDisplay(skill) {
   const [hasSearched, setHasSearched] = useState(false);
   const [searchMeta, setSearchMeta] = useState(null);
   const [activeProfile, setActiveProfile] = useState(null);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceMode, setVoiceMode] = useState("chat");
+  const [showWelcome, setShowWelcome] = useState(
+    () => !localStorage.getItem(ONBOARDING_STORAGE_KEY)
+  );
 
   // Fetch active saved profile on load to show current profile criteria
   useEffect(() => {
     const fetchActiveProfile = async () => {
       try {
-        const response = await fetch("http://127.0.0.1:8000/api/profile");
+        const response = await apiFetch("/api/profile");
         if (response.ok) {
           const data = await response.json();
           if (data.success && data.profile) {
@@ -467,8 +1167,8 @@ function normalizeSkillForDisplay(skill) {
     setJobs([]);
 
     try {
-      const response = await fetch(
-        "http://127.0.0.1:8000/api/jobs/match-profile",
+      const response = await apiFetch(
+        "/api/jobs/match-profile",
         {
           method: "POST",
           headers: {
@@ -530,8 +1230,8 @@ function normalizeSkillForDisplay(skill) {
     setTraining(null);
 
     try {
-      const response = await fetch(
-        "http://127.0.0.1:8000/api/training/generate",
+      const response = await apiFetch(
+        "/api/training/generate",
         {
           method: "POST",
           headers: {
@@ -584,7 +1284,7 @@ function normalizeSkillForDisplay(skill) {
     setProgressError("");
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/progress");
+      const response = await apiFetch("/api/progress");
       if (!response.ok) {
         throw new Error("Progress API request failed");
       }
@@ -719,7 +1419,7 @@ function normalizeSkillForDisplay(skill) {
     setPracticeCompleted(false);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/practice/generate", {
+      const response = await apiFetch("/api/practice/generate", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -766,7 +1466,7 @@ function normalizeSkillForDisplay(skill) {
     setPracticeEvaluation(null);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/practice/evaluate", {
+      const response = await apiFetch("/api/practice/evaluate", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -877,10 +1577,13 @@ function normalizeSkillForDisplay(skill) {
 
     <Routes>
 
-      <Route path="/profile" element={<ProfilePage />} />
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/register" element={<RegisterPage />} />
+
+      <Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
 
       <Route path="/" element={
-
+        <ProtectedRoute>
         <div className="app">
 
       {/* ======================================================
@@ -897,11 +1600,73 @@ function normalizeSkillForDisplay(skill) {
           </p>
         </div>
 
-        <button className="voice-button">
-          🎤 Talk to AI
-        </button>
+        <div className="header-actions">
+          {user && <span className="user-email-badge">{user.email}</span>}
+          <button
+            type="button"
+            className="voice-button"
+            onClick={() => {
+              setVoiceMode("chat");
+              setVoiceOpen(true);
+            }}>
+            🎤 Talk to AI
+          </button>
+          {user && (
+            <button
+              type="button"
+              className="logout-button"
+              onClick={logout}>
+              Logout
+            </button>
+          )}
+        </div>
 
       </header>
+
+      {showWelcome && (
+        <div className="onboarding-welcome-banner">
+          <div>
+            <strong>👋 Welcome to AI Job Finder!</strong>
+            <p>
+              Our AI Guide can walk you through Profile Setup, Job Matching,
+              Skill Gap Overview, AI Training, Practice, and Progress Dashboard.
+            </p>
+          </div>
+          <div className="onboarding-welcome-actions">
+            <button
+              type="button"
+              className="voice-primary-btn"
+              onClick={() => {
+                setVoiceMode("tour");
+                setVoiceOpen(true);
+              }}
+            >
+              🧭 Start Guided Tour
+            </button>
+            <button
+              type="button"
+              className="voice-secondary-btn"
+              onClick={() => {
+                localStorage.setItem(ONBOARDING_STORAGE_KEY, "true");
+                setShowWelcome(false);
+              }}
+            >
+              Skip Tour
+            </button>
+          </div>
+        </div>
+      )}
+
+      <VoiceAssistantModal
+        isOpen={voiceOpen}
+        onClose={() => setVoiceOpen(false)}
+        initialMode={voiceMode}
+        onboardingContext={{
+          currentRoute: "/",
+          profileSaved: Boolean(activeProfile?.name && activeProfile?.skills),
+        }}
+        onOnboardingDone={() => setShowWelcome(false)}
+      />
 
 
       {/* ======================================================
@@ -2116,6 +2881,7 @@ function normalizeSkillForDisplay(skill) {
       </footer>
 
     </div>
+    </ProtectedRoute>
     } />
 
     </Routes>

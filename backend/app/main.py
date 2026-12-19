@@ -1,11 +1,34 @@
-from fastapi import FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
 from pydantic import BaseModel
 from typing import Literal
 from fastapi.middleware.cors import CORSMiddleware
+from urllib.parse import urlparse
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 from app.job_matcher import rank_jobs
-from app.database import SessionLocal
-from app.models import UserProfile as UserProfileModel
-import sqlite3
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+from app.auth import (
+    COOKIE_SAMESITE,
+    COOKIE_SECURE,
+    CSRF_COOKIE_NAME,
+    clear_auth_cookies,
+    create_access_token,
+    generate_csrf_token,
+    get_current_user,
+    hash_password,
+    set_auth_cookies,
+    validate_cookie_security,
+    validate_jwt_secret,
+    verify_csrf,
+    verify_password,
+)
+from app.database import SessionLocal, get_db
+from app.models import PracticeResult, User, UserProfile as UserProfileModel
 import re
 import json
 import os
@@ -24,71 +47,61 @@ app = FastAPI(
     version="1.0.0"
 )
 
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+def get_cors_origins() -> list[str]:
+    """Parse and validate comma-separated CORS_ORIGINS from environment."""
+    raw = os.getenv("CORS_ORIGINS", "http://localhost:5173")
+    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    if not origins:
+        return ["http://localhost:5173"]
+
+    for origin in origins:
+        if origin == "*":
+            raise RuntimeError(
+                "Wildcard '*' is not allowed in CORS_ORIGINS when allow_credentials=True."
+            )
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise RuntimeError(f"Invalid CORS origin configured: {origin!r}")
+
+    return origins
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=get_cors_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-CSRF-Token"],
 )
 
 
-# ============================================================
-# DATABASE
-# ============================================================
-
-DATABASE_NAME = os.path.join(
-    os.path.dirname(__file__),
-    "ai_job_finder.db"
-)
+@app.on_event("startup")
+def validate_security_config() -> None:
+    """Fail fast on startup if JWT_SECRET_KEY or production cookie settings are invalid."""
+    validate_jwt_secret()
+    validate_cookie_security()
 
 
-def get_db_connection():
-    connection = sqlite3.connect(DATABASE_NAME)
-    connection.row_factory = sqlite3.Row
-    return connection
-
-
-def init_database():
-    connection = sqlite3.connect(DATABASE_NAME)
-    cursor = connection.cursor()
-
-    # Existing practice table
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS practice_results (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            target_role TEXT NOT NULL,
-            topic TEXT NOT NULL,
-            difficulty TEXT NOT NULL,
-            score REAL NOT NULL,
-            user_answer TEXT NOT NULL
-        )
-    """)
-
-    # New user profile table
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_profiles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            skills TEXT NOT NULL,
-            experience REAL NOT NULL,
-            location TEXT NOT NULL,
-            preferred_role TEXT NOT NULL,
-            expected_salary TEXT NOT NULL
-        )
-    """)
-
-    connection.commit()
-    connection.close()
-
-
-# Make sure database/tables exist
-init_database()
+# Database connections are managed via SQLAlchemy SessionLocal in app.database.
 
 
 # ============================================================
 # REQUEST MODELS
 # ============================================================
+
+class AuthRegisterRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AuthLoginRequest(BaseModel):
+    email: str
+    password: str
+
 
 class AIRequest(BaseModel):
     prompt: str
@@ -168,11 +181,148 @@ class PracticeEvaluateRequest(BaseModel):
 # HOME
 # ============================================================
 
+FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+FRONTEND_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
+
+
+@app.get("/api/health")
+def health_check():
+    return {"status": "ok"}
+
+
 @app.get("/")
 def home():
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
     return {
         "success": True,
         "message": "AI Job Finder API is running"
+    }
+
+
+# ============================================================
+# AUTHENTICATION ENDPOINTS
+# ============================================================
+
+@app.get("/api/auth/csrf")
+def get_csrf_token(response: Response):
+    csrf_token = generate_csrf_token()
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_token,
+        httponly=False,
+        secure=COOKIE_SECURE,
+        samesite=COOKIE_SAMESITE,
+        path="/",
+    )
+    return {"csrf_token": csrf_token}
+
+
+@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+@limiter.limit("5/minute")
+def register_user(
+    request: Request,
+    payload: AuthRegisterRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    normalized_email = payload.email.strip().lower()
+    if not normalized_email or "@" not in normalized_email or "." not in normalized_email.split("@")[-1]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide a valid email address.",
+        )
+
+    if len(payload.password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 8 characters long.",
+        )
+
+    existing_user = db.query(User).filter(User.email == normalized_email).first()
+    if existing_user is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+
+    new_user = User(
+        email=normalized_email,
+        hashed_password=hash_password(payload.password),
+        is_active=True,
+    )
+    try:
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+    except Exception:
+        db.rollback()
+        raise
+
+    token = create_access_token(user_id=new_user.id, email=new_user.email)
+    csrf_token = generate_csrf_token()
+    set_auth_cookies(response, token, csrf_token)
+
+    return {
+        "success": True,
+        "user": {
+            "id": new_user.id,
+            "email": new_user.email,
+            "is_active": new_user.is_active,
+        },
+    }
+
+
+@app.post("/api/auth/login")
+@limiter.limit("5/minute")
+def login_user(
+    request: Request,
+    payload: AuthLoginRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    normalized_email = payload.email.strip().lower()
+    user = db.query(User).filter(User.email == normalized_email).first()
+
+    if user is None or not user.is_active or not verify_password(payload.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
+
+    token = create_access_token(user_id=user.id, email=user.email)
+    csrf_token = generate_csrf_token()
+    set_auth_cookies(response, token, csrf_token)
+
+    return {
+        "success": True,
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "is_active": user.is_active,
+        },
+    }
+
+
+@app.post("/api/auth/logout")
+def logout_user(
+    response: Response,
+    _: None = Depends(verify_csrf),
+):
+    clear_auth_cookies(response)
+    return {"success": True, "message": "Logged out successfully"}
+
+
+@app.get("/api/auth/me")
+def get_me(current_user: User = Depends(get_current_user)):
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "is_active": current_user.is_active,
+        "created_at": current_user.created_at.isoformat() if current_user.created_at else None,
     }
 
 
@@ -529,7 +679,12 @@ Number the questions clearly.
 # ============================================================
 
 @app.post("/api/practice/evaluate")
-def evaluate_practice(request: PracticeEvaluateRequest):
+def evaluate_practice(
+    request: PracticeEvaluateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
 
     prompt = f"""
 You are an expert technical interviewer and trainer.
@@ -579,22 +734,20 @@ Do not insult or discourage the candidate.
     else:
         score = 0.0
 
-    connection = get_db_connection()
-
-    connection.execute("""
-        INSERT INTO practice_results
-        (target_role, topic, difficulty, score, user_answer)
-        VALUES (?, ?, ?, ?, ?)
-    """, (
-        request.target_role,
-        request.topic,
-        request.difficulty,
-        score,
-        request.user_answer
-    ))
-
-    connection.commit()
-    connection.close()
+    try:
+        practice_record = PracticeResult(
+            user_id=current_user.id,
+            target_role=request.target_role,
+            topic=request.topic,
+            difficulty=request.difficulty,
+            score=score,
+            user_answer=request.user_answer,
+        )
+        db.add(practice_record)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return {
         "success": True,
@@ -610,56 +763,58 @@ Do not insult or discourage the candidate.
 # ============================================================
 
 @app.get("/api/progress")
-def get_progress():
+def get_progress(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
 
-    connection = get_db_connection()
+    summary_row = (
+        db.query(
+            func.count(PracticeResult.id),
+            func.coalesce(func.avg(PracticeResult.score), 0.0),
+            func.coalesce(func.max(PracticeResult.score), 0.0),
+        )
+        .filter(PracticeResult.user_id == current_user.id)
+        .one()
+    )
 
-    summary = connection.execute("""
-        SELECT
-            COUNT(*),
-            COALESCE(AVG(score), 0),
-            COALESCE(MAX(score), 0)
-        FROM practice_results
-    """).fetchone()
+    total_attempts = int(summary_row[0] or 0)
+    average_score = float(summary_row[1] or 0.0)
+    best_score = float(summary_row[2] or 0.0)
 
-    results = connection.execute("""
-        SELECT
-            topic,
-            difficulty,
-            score
-        FROM practice_results
-        ORDER BY id DESC
-        LIMIT 20
-    """).fetchall()
+    results = (
+        db.query(PracticeResult.topic, PracticeResult.difficulty, PracticeResult.score)
+        .filter(PracticeResult.user_id == current_user.id)
+        .order_by(PracticeResult.id.desc())
+        .limit(20)
+        .all()
+    )
 
-    topic_rows = connection.execute("""
-        SELECT
-            TRIM(topic) as topic_name,
-            score
-        FROM practice_results
-        ORDER BY id ASC
-    """).fetchall()
-
-    connection.close()
+    topic_rows = (
+        db.query(PracticeResult.topic, PracticeResult.score)
+        .filter(PracticeResult.user_id == current_user.id)
+        .order_by(PracticeResult.id.asc())
+        .all()
+    )
 
     history = []
 
     for result in results:
         history.append({
-            "topic": result["topic"],
-            "difficulty": result["difficulty"],
-            "score": result["score"]
+            "topic": result.topic,
+            "difficulty": result.difficulty,
+            "score": float(result.score)
         })
 
     # Group by normalized topic (trimmed, case-insensitive)
     topics_grouped = {}
     for row in topic_rows:
-        raw_name = row["topic_name"] or ""
+        raw_name = row.topic or ""
         clean_name = raw_name.strip()
         if not clean_name:
             continue
         key = clean_name.lower()
-        score = float(row["score"] or 0.0)
+        score = float(row.score or 0.0)
 
         if key not in topics_grouped:
             topics_grouped[key] = {
@@ -687,9 +842,9 @@ def get_progress():
 
     return {
         "success": True,
-        "total_attempts": summary[0],
-        "average_score": round(summary[1], 2),
-        "best_score": summary[2],
+        "total_attempts": total_attempts,
+        "average_score": round(average_score, 2),
+        "best_score": best_score,
         "history": history,
         "skills_summary": skills_summary
     }
@@ -700,17 +855,17 @@ def get_progress():
 # ============================================================
 
 @app.get("/api/progress/analyze")
-def analyze_progress():
+def analyze_progress(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
 
-    connection = get_db_connection()
-
-    results = connection.execute("""
-        SELECT topic, difficulty, score
-        FROM practice_results
-        ORDER BY id ASC
-    """).fetchall()
-
-    connection.close()
+    results = (
+        db.query(PracticeResult.topic, PracticeResult.difficulty, PracticeResult.score)
+        .filter(PracticeResult.user_id == current_user.id)
+        .order_by(PracticeResult.id.asc())
+        .all()
+    )
 
     if not results:
         return {
@@ -722,9 +877,9 @@ def analyze_progress():
 
     for result in results:
         progress_text += (
-            f"Topic: {result['topic']}, "
-            f"Difficulty: {result['difficulty']}, "
-            f"Score: {result['score']}/10\n"
+            f"Topic: {result.topic}, "
+            f"Difficulty: {result.difficulty}, "
+            f"Score: {float(result.score)}/10\n"
         )
 
     prompt = f"""
@@ -792,13 +947,17 @@ def jobs_search(
 # ============================================================
 
 @app.post("/api/profile")
-def create_profile(profile: UserProfile):
-
-    db = SessionLocal()
+def create_profile(
+    profile: UserProfile,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
 
     try:
 
         new_profile = UserProfileModel(
+            user_id=current_user.id,
             name=profile.name,
             skills=json.dumps(profile.skills),
             experience=profile.experience,
@@ -818,8 +977,9 @@ def create_profile(profile: UserProfile):
             "id": new_profile.id
         }
 
-    finally:
-        db.close()
+    except Exception:
+        db.rollback()
+        raise
 
 
 # ============================================================
@@ -827,39 +987,36 @@ def create_profile(profile: UserProfile):
 # ============================================================
 
 @app.get("/api/profile")
-def get_profile():
+def get_profile(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
 
-    db = SessionLocal()
+    profile = (
+        db.query(UserProfileModel)
+        .filter(UserProfileModel.user_id == current_user.id)
+        .order_by(UserProfileModel.id.desc())
+        .first()
+    )
 
-    try:
-
-        profile = (
-            db.query(UserProfileModel)
-            .order_by(UserProfileModel.id.desc())
-            .first()
-        )
-
-        if profile is None:
-            return {
-                "success": False,
-                "message": "No user profile found"
-            }
-
+    if profile is None:
         return {
-            "success": True,
-            "profile": {
-                "id": profile.id,
-                "name": profile.name,
-                "skills": json.loads(profile.skills),
-                "experience": profile.experience,
-                "location": profile.location,
-                "preferred_role": profile.preferred_role,
-                "expected_salary": profile.expected_salary
-            }
+            "success": False,
+            "message": "No user profile found"
         }
 
-    finally:
-        db.close()
+    return {
+        "success": True,
+        "profile": {
+            "id": profile.id,
+            "name": profile.name,
+            "skills": json.loads(profile.skills),
+            "experience": profile.experience,
+            "location": profile.location,
+            "preferred_role": profile.preferred_role,
+            "expected_salary": profile.expected_salary
+        }
+    }
 
 
 # ============================================================
@@ -997,22 +1154,22 @@ Rules:
 # ============================================================
 
 @app.post("/api/jobs/match-profile")
-def match_jobs_from_saved_profile():
+def match_jobs_from_saved_profile(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
 
     # --------------------------------------------------------
-    # 1. Get latest saved profile using SQLAlchemy
+    # 1. Get latest saved profile for current_user
     # --------------------------------------------------------
 
-    db = SessionLocal()
-
-    try:
-        profile = (
-            db.query(UserProfileModel)
-            .order_by(UserProfileModel.id.desc())
-            .first()
-        )
-    finally:
-        db.close()
+    profile = (
+        db.query(UserProfileModel)
+        .filter(UserProfileModel.user_id == current_user.id)
+        .order_by(UserProfileModel.id.desc())
+        .first()
+    )
 
     # --------------------------------------------------------
     # 2. Check whether profile exists
@@ -1219,6 +1376,22 @@ Rules:
 
 @app.post("/api/training/generate")
 def generate_training(request: TrainingRequest):
+    normalized_skill = (request.skill or "").strip().lower()
+    skill_context = ""
+    if normalized_skill in {"bms", "building management system", "building management"}:
+        skill_context = """
+Skill-Specific Context (IMPORTANT):
+- Interpret BMS strictly as **Building Management System** in the context of building automation and HVAC.
+- Do NOT interpret BMS as Battery Management System.
+- Focus on relevant topics such as:
+  - Building automation and HVAC systems
+  - Sensors and actuators
+  - DDC controllers
+  - AHU, chillers and pumps
+  - HVAC monitoring and control
+  - Alarms and energy management
+  - Building automation system integration
+"""
 
     prompt = f"""
 You are an expert technical trainer.
@@ -1230,6 +1403,7 @@ Skill:
 
 Level:
 {request.level}
+{skill_context}
 
 Create the lesson using exactly these sections:
 
@@ -1338,3 +1512,23 @@ Return exactly this structure:
             "message": "Unable to generate training lesson.",
             "error": "The AI service is temporarily unavailable or returned an invalid lesson format. Please try again."
         }
+
+
+# ============================================================
+# SAME-ORIGIN REACT STATIC HOSTING & SPA FALLBACK
+# ============================================================
+
+if FRONTEND_ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_ASSETS_DIR)), name="frontend-assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa_fallback(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
+
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
