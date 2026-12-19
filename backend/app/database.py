@@ -10,7 +10,18 @@ load_dotenv(dotenv_path=ENV_PATH, override=False)
 # DATABASE URL
 # ============================================================
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ai_job_finder_sqlalchemy.db")
+def normalize_database_url(url: str) -> str:
+    """Normalize Render/standard PostgreSQL URLs to use the psycopg v3 driver."""
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
+DATABASE_URL = normalize_database_url(
+    os.getenv("DATABASE_URL", "sqlite:///./ai_job_finder_sqlalchemy.db")
+)
 
 
 # ============================================================
